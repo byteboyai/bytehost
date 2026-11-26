@@ -75,6 +75,49 @@ pub struct ShutdownReport {
     pub shutdown_ms: u128,
 }
 
+/// A JS dialog that is blocking its renderer until the product answers (or the
+/// deadline in [`DIALOG_TIMEOUT`] passes). `kind` is one of `alert`, `confirm`,
+/// `prompt`, `before_unload`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDialog {
+    pub dialog_id: String,
+    pub target: TargetId,
+    pub kind: String,
+    pub message: String,
+    pub default_prompt: Option<String>,
+    pub is_reload: bool,
+    pub opened_at_ms: u64,
+}
+
+/// A popup/new-window attempt that was blocked and recorded. Popups never
+/// become untracked CEF browsers in this slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupRecord {
+    pub url: String,
+    pub opener: Option<TargetId>,
+    pub at_ms: u64,
+}
+
+/// How long a dialog may block before `pump` dismisses it. Without this a page
+/// could hang every later observe/input command forever.
+pub const DIALOG_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded popup history per runtime; the wire keeps only the newest.
+pub const POPUP_HISTORY: usize = 64;
+
+fn push_popup(queue: &mut VecDeque<PopupRecord>, record: PopupRecord) {
+    queue.push_back(record);
+    while queue.len() > POPUP_HISTORY {
+        queue.pop_front();
+    }
+}
+
+struct PendingDialogState {
+    info: PendingDialog,
+    identity: TargetIdentity,
+    callback: JsdialogCallback,
+    deadline: Instant,
+}
+
 struct TargetEntry {
     identity: TargetIdentity,
     tab: TabId,
@@ -112,6 +155,9 @@ struct RuntimeState {
     devtools_events: VecDeque<DevToolsEvent>,
     events: VecDeque<EventEnvelope>,
     closing: HashSet<TargetId>,
+    next_dialog_serial: u64,
+    dialogs: HashMap<String, PendingDialogState>,
+    popups: VecDeque<PopupRecord>,
     allow: NavigationPolicy,
 }
 
@@ -221,6 +267,9 @@ wrap_client! {
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(RuntimeRequestHandler::new(self.allow.clone()))
         }
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(RuntimeJsDialogHandler::new(self.shared.clone()))
+        }
     }
 }
 
@@ -292,10 +341,10 @@ wrap_life_span_handler! {
     impl LifeSpanHandler {
         fn on_before_popup(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _popup_id: i32,
-            _target_url: Option<&CefString>,
+            target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
             _user_gesture: i32,
@@ -306,7 +355,27 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
-            // Popups still need an explicit tracked target/opener policy (T6).
+            // Never create an untracked popup. Record the attempt (with opener)
+            // so the product can report it, then block it.
+            let url = target_url.map(|url| url.to_string()).unwrap_or_default();
+            if !url.is_empty() {
+                let mut browser = browser.cloned();
+                let identity = {
+                    let state = self.shared.borrow();
+                    browser_identity(&state, browser.as_mut())
+                };
+                let opener = identity.as_ref().map(|identity| identity.target.clone());
+                let mut state = self.shared.borrow_mut();
+                push_popup(
+                    &mut state.popups,
+                    PopupRecord {
+                        url: url.clone(),
+                        opener: opener.clone(),
+                        at_ms: now_ms(),
+                    },
+                );
+                state.emit(identity, BrowserEvent::Popup { url, opener });
+            }
             1
         }
 
@@ -365,6 +434,20 @@ wrap_life_span_handler! {
                 return;
             };
             if let Some(entry) = state.targets.remove(&target) {
+                let dialog_ids: Vec<String> = state
+                    .dialogs
+                    .iter()
+                    .filter(|(_, dialog)| dialog.info.target == target)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in dialog_ids {
+                    if let Some(dialog) = state.dialogs.remove(&id) {
+                        state.emit(
+                            Some(dialog.identity),
+                            BrowserEvent::DialogClosed { dialog_id: id },
+                        );
+                    }
+                }
                 state.closing.remove(&target);
                 state.emit(
                     Some(entry.identity),
@@ -375,6 +458,158 @@ wrap_life_span_handler! {
 
         fn do_close(&self, _browser: Option<&mut Browser>) -> i32 {
             0
+        }
+    }
+}
+
+fn dialog_kind_label(kind: JsdialogType) -> &'static str {
+    if kind.get_raw() == JsdialogType::ALERT.get_raw() {
+        "alert"
+    } else if kind.get_raw() == JsdialogType::CONFIRM.get_raw() {
+        "confirm"
+    } else if kind.get_raw() == JsdialogType::PROMPT.get_raw() {
+        "prompt"
+    } else {
+        "other"
+    }
+}
+
+fn drop_dialogs_for(shared: &Rc<RefCell<RuntimeState>>, browser: Option<&mut Browser>) {
+    let mut browser = browser.cloned();
+    let identity = {
+        let state = shared.borrow();
+        browser_identity(&state, browser.as_mut())
+    };
+    let Some(identity) = identity else { return };
+    let mut state = shared.borrow_mut();
+    let ids: Vec<String> = state
+        .dialogs
+        .iter()
+        .filter(|(_, dialog)| dialog.info.target == identity.target)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        if let Some(dialog) = state.dialogs.remove(&id) {
+            state.emit(
+                Some(dialog.identity),
+                BrowserEvent::DialogClosed { dialog_id: id },
+            );
+        }
+    }
+}
+
+wrap_jsdialog_handler! {
+    struct RuntimeJsDialogHandler {
+        shared: Rc<RefCell<RuntimeState>>,
+    }
+
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            browser: Option<&mut Browser>,
+            _origin_url: Option<&CefString>,
+            dialog_type: JsdialogType,
+            message_text: Option<&CefString>,
+            default_prompt_text: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            _suppress_message: Option<&mut i32>,
+        ) -> i32 {
+            let Some(callback) = callback.cloned() else { return 0 };
+            let mut browser = browser.cloned();
+            let identity = {
+                let state = self.shared.borrow();
+                browser_identity(&state, browser.as_mut())
+            };
+            let Some(identity) = identity else { return 0 };
+            let mut state = self.shared.borrow_mut();
+            state.next_dialog_serial += 1;
+            let dialog_id = format!("dialog-{}", state.next_dialog_serial);
+            let info = PendingDialog {
+                dialog_id: dialog_id.clone(),
+                target: identity.target.clone(),
+                kind: dialog_kind_label(dialog_type).to_owned(),
+                message: message_text
+                    .map(|text| text.to_string())
+                    .unwrap_or_default(),
+                default_prompt: default_prompt_text.map(|text| text.to_string()),
+                is_reload: false,
+                opened_at_ms: now_ms(),
+            };
+            state.emit(
+                Some(identity.clone()),
+                BrowserEvent::DialogOpened {
+                    dialog_id: dialog_id.clone(),
+                    dialog_kind: info.kind.clone(),
+                    message: info.message.clone(),
+                },
+            );
+            state.dialogs.insert(
+                dialog_id,
+                PendingDialogState {
+                    info,
+                    identity,
+                    callback,
+                    deadline: Instant::now() + DIALOG_TIMEOUT,
+                },
+            );
+            // Handled: CEF must not fall back to its own untracked modal dialog.
+            1
+        }
+
+        fn on_before_unload_dialog(
+            &self,
+            browser: Option<&mut Browser>,
+            message_text: Option<&CefString>,
+            is_reload: i32,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> i32 {
+            let Some(callback) = callback.cloned() else { return 0 };
+            let mut browser = browser.cloned();
+            let identity = {
+                let state = self.shared.borrow();
+                browser_identity(&state, browser.as_mut())
+            };
+            let Some(identity) = identity else { return 0 };
+            let mut state = self.shared.borrow_mut();
+            state.next_dialog_serial += 1;
+            let dialog_id = format!("dialog-{}", state.next_dialog_serial);
+            let info = PendingDialog {
+                dialog_id: dialog_id.clone(),
+                target: identity.target.clone(),
+                kind: "before_unload".to_owned(),
+                message: message_text
+                    .map(|text| text.to_string())
+                    .unwrap_or_default(),
+                default_prompt: None,
+                is_reload: is_reload != 0,
+                opened_at_ms: now_ms(),
+            };
+            state.emit(
+                Some(identity.clone()),
+                BrowserEvent::DialogOpened {
+                    dialog_id: dialog_id.clone(),
+                    dialog_kind: info.kind.clone(),
+                    message: info.message.clone(),
+                },
+            );
+            state.dialogs.insert(
+                dialog_id,
+                PendingDialogState {
+                    info,
+                    identity,
+                    callback,
+                    deadline: Instant::now() + DIALOG_TIMEOUT,
+                },
+            );
+            1
+        }
+
+        fn on_reset_dialog_state(&self, browser: Option<&mut Browser>) {
+            drop_dialogs_for(&self.shared, browser);
+        }
+
+        fn on_dialog_closed(&self, browser: Option<&mut Browser>) {
+            drop_dialogs_for(&self.shared, browser);
         }
     }
 }
@@ -631,6 +866,9 @@ impl CefRuntime {
             devtools_events: VecDeque::new(),
             events: VecDeque::new(),
             closing: HashSet::new(),
+            next_dialog_serial: 0,
+            dialogs: HashMap::new(),
+            popups: VecDeque::new(),
             allow: config
                 .navigation_policy
                 .clone()
@@ -760,7 +998,86 @@ impl CefRuntime {
     }
 
     pub fn pump(&self) {
+        self.expire_dialogs();
         do_message_loop_work();
+    }
+
+    /// Dismiss dialogs that have blocked their renderer past [`DIALOG_TIMEOUT`].
+    /// Called from `pump` so a product that never answers cannot wedge the page
+    /// forever; the renderer sees a cancel (`success=0`).
+    fn expire_dialogs(&self) {
+        let expired: Vec<PendingDialogState> = {
+            let mut state = self.shared.borrow_mut();
+            let now = Instant::now();
+            let ids: Vec<String> = state
+                .dialogs
+                .iter()
+                .filter(|(_, dialog)| dialog.deadline <= now)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| state.dialogs.remove(&id))
+                .collect()
+        };
+        if expired.is_empty() {
+            return;
+        }
+        for dialog in &expired {
+            dialog.callback.cont(0, None);
+        }
+        let mut state = self.shared.borrow_mut();
+        for dialog in expired {
+            state.emit(
+                Some(dialog.identity),
+                BrowserEvent::DialogClosed {
+                    dialog_id: dialog.info.dialog_id,
+                },
+            );
+        }
+    }
+
+    /// Dialogs currently blocking a renderer, oldest first.
+    pub fn pending_dialogs(&self) -> Vec<PendingDialog> {
+        let state = self.shared.borrow();
+        let mut dialogs: Vec<_> = state
+            .dialogs
+            .values()
+            .map(|dialog| dialog.info.clone())
+            .collect();
+        dialogs.sort_by_key(|dialog| dialog.opened_at_ms);
+        dialogs
+    }
+
+    /// Blocked popup attempts, oldest first (bounded by [`POPUP_HISTORY`]).
+    pub fn popup_records(&self) -> Vec<PopupRecord> {
+        self.shared.borrow().popups.iter().cloned().collect()
+    }
+
+    /// Answer a pending dialog. `accept=false` dismisses/cancels (and keeps the
+    /// page for `before_unload`); `prompt_text` is only used by `prompt`.
+    pub fn respond_dialog(
+        &self,
+        dialog_id: &str,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> Result<(), BrowserError> {
+        let dialog = self.shared.borrow_mut().dialogs.remove(dialog_id);
+        let Some(dialog) = dialog else {
+            return Err(BrowserError::new(
+                ErrorClass::InvalidParams,
+                format!("dialog {dialog_id} is not pending"),
+            ));
+        };
+        let input = prompt_text.map(CefString::from);
+        dialog.callback.cont(accept as i32, input.as_ref());
+        let mut state = self.shared.borrow_mut();
+        state.emit(
+            Some(dialog.identity),
+            BrowserEvent::DialogClosed {
+                dialog_id: dialog.info.dialog_id,
+            },
+        );
+        Ok(())
     }
 
     pub fn create_target(
@@ -1114,6 +1431,18 @@ impl CefRuntime {
     /// On error CEF remains loaded intentionally; the host MUST terminate the
     /// process. Do not attempt another runtime or continue using CEF.
     pub fn shutdown(self) -> Result<ShutdownReport, BrowserError> {
+        // A pending dialog would otherwise keep its renderer blocking teardown.
+        let dialogs: Vec<PendingDialogState> = self
+            .shared
+            .borrow_mut()
+            .dialogs
+            .drain()
+            .map(|(_, dialog)| dialog)
+            .collect();
+        for dialog in &dialogs {
+            dialog.callback.cont(0, None);
+        }
+
         let drain_start = Instant::now();
         let browsers: Vec<Browser> = self
             .shared
@@ -1220,4 +1549,47 @@ pub fn schedule_deadline(delay_ms: i64) -> Instant {
 
 pub fn profile_dir_for(data_root: &Path, scope: &ProfileScope) -> PathBuf {
     profile_paths(data_root, scope).root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn popup(n: usize) -> PopupRecord {
+        PopupRecord {
+            url: format!("https://example.test/{n}"),
+            opener: None,
+            at_ms: n as u64,
+        }
+    }
+
+    #[test]
+    fn popup_history_keeps_the_newest_and_drops_the_oldest() {
+        let mut queue = VecDeque::new();
+        for n in 0..(POPUP_HISTORY + 5) {
+            push_popup(&mut queue, popup(n));
+        }
+        assert_eq!(queue.len(), POPUP_HISTORY);
+        assert_eq!(
+            queue.front().unwrap().url,
+            format!("https://example.test/{}", 5)
+        );
+        assert_eq!(
+            queue.back().unwrap().url,
+            format!("https://example.test/{}", POPUP_HISTORY + 4)
+        );
+    }
+
+    #[test]
+    fn dialog_kinds_map_to_stable_wire_names() {
+        assert_eq!(dialog_kind_label(JsdialogType::ALERT), "alert");
+        assert_eq!(dialog_kind_label(JsdialogType::CONFIRM), "confirm");
+        assert_eq!(dialog_kind_label(JsdialogType::PROMPT), "prompt");
+    }
+
+    #[test]
+    fn dialog_timeout_is_bounded() {
+        assert!(DIALOG_TIMEOUT >= Duration::from_secs(5));
+        assert!(DIALOG_TIMEOUT <= Duration::from_secs(60));
+    }
 }
