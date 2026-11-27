@@ -36,6 +36,9 @@ pub struct CefRuntimeConfig {
     pub no_sandbox: bool,
     pub persist_session_cookies: bool,
     pub user_agent: Option<String>,
+    /// Downloads are written under `browser/cef/artifacts/downloads` and
+    /// canceled when they exceed this many bytes.
+    pub max_download_bytes: u64,
     /// Wake the host event loop; must only schedule, never pump from another thread.
     pub scheduler: PumpScheduler,
     /// Navigation gate for API calls and all frame navigations/redirects.
@@ -107,6 +110,83 @@ pub struct PopupRecord {
 pub const DIALOG_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded popup history per runtime; the wire keeps only the newest.
 pub const POPUP_HISTORY: usize = 64;
+/// Default download ceiling; larger downloads are canceled with `too_large`.
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Bounded download history per runtime.
+pub const DOWNLOAD_HISTORY: usize = 64;
+
+/// One browser download. `path` is absolute and always under the runtime's
+/// downloads root; the product decides whether/how to surface it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadInfo {
+    pub download_id: String,
+    pub target: Option<TargetId>,
+    pub url: String,
+    pub suggested_name: String,
+    pub path: Option<String>,
+    /// `in_progress` / `completed` / `canceled` / `interrupted`.
+    pub state: String,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: i32,
+    pub started_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub interrupt_reason: Option<String>,
+}
+
+struct DownloadState {
+    info: DownloadInfo,
+    cancel_requested: bool,
+}
+
+fn sanitize_download_name(suggested: &str) -> String {
+    let file = Path::new(suggested)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut name: String = file
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    name = name.trim().trim_start_matches('.').to_owned();
+    if name.is_empty() {
+        name = "download".to_owned();
+    }
+    name.chars().take(120).collect()
+}
+
+/// Pick a path under `root` that does not collide with an existing file. The
+/// caller must already have created `root`.
+fn unique_download_path(root: &Path, name: &str) -> PathBuf {
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_owned());
+    let extension = Path::new(name)
+        .extension()
+        .map(|extension| extension.to_string_lossy().into_owned());
+    for index in 0..1000 {
+        let candidate_name = if index == 0 {
+            name.to_owned()
+        } else {
+            match &extension {
+                Some(extension) => format!("{stem}-{index}.{extension}"),
+                None => format!("{stem}-{index}"),
+            }
+        };
+        let candidate = root.join(&candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    root.join(format!("download-{}", now_ms()))
+}
 
 fn push_popup(queue: &mut VecDeque<PopupRecord>, record: PopupRecord) {
     queue.push_back(record);
@@ -162,6 +242,9 @@ struct RuntimeState {
     next_dialog_serial: u64,
     dialogs: HashMap<String, PendingDialogState>,
     popups: VecDeque<PopupRecord>,
+    downloads_root: PathBuf,
+    max_download_bytes: u64,
+    downloads: VecDeque<DownloadState>,
     allow: NavigationPolicy,
 }
 
@@ -273,6 +356,9 @@ wrap_client! {
         }
         fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
             Some(RuntimeJsDialogHandler::new(self.shared.clone()))
+        }
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(RuntimeDownloadHandler::new(self.shared.clone()))
         }
     }
 }
@@ -618,8 +704,184 @@ wrap_jsdialog_handler! {
     }
 }
 
-wrap_load_handler! {
-    struct RuntimeLoadHandler {
+wrap_download_handler! {
+    struct RuntimeDownloadHandler {
+        shared: Rc<RefCell<RuntimeState>>,
+    }
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> i32 {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> i32 {
+            let (Some(item), Some(callback)) = (download_item, callback) else {
+                return 0;
+            };
+            let callback = callback.clone();
+            let id = item.id().to_string();
+            let url = CefString::from(&item.url()).to_string();
+            let suggested = suggested_name
+                .map(|name| name.to_string())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| format!("download-{id}"));
+            let name = sanitize_download_name(&suggested);
+            let mut browser = browser.cloned();
+            let identity = {
+                let state = self.shared.borrow();
+                browser_identity(&state, browser.as_mut())
+            };
+            let target = identity.as_ref().map(|identity| identity.target.clone());
+            let path = {
+                let mut state = self.shared.borrow_mut();
+                let path = unique_download_path(&state.downloads_root, &name);
+                while state.downloads.len() >= DOWNLOAD_HISTORY {
+                    state.downloads.pop_front();
+                }
+                let now = now_ms();
+                let path_text = path.to_string_lossy().into_owned();
+                state.downloads.push_back(DownloadState {
+                    info: DownloadInfo {
+                        download_id: id.clone(),
+                        target,
+                        url: url.clone(),
+                        suggested_name: name,
+                        path: Some(path_text.clone()),
+                        state: "in_progress".to_owned(),
+                        received_bytes: 0,
+                        total_bytes: 0,
+                        percent: 0,
+                        started_at_ms: now,
+                        updated_at_ms: now,
+                        interrupt_reason: None,
+                    },
+                    cancel_requested: false,
+                });
+                state.emit(
+                    identity,
+                    BrowserEvent::Download {
+                        download_id: id,
+                        url,
+                        path: Some(path_text),
+                        state: "in_progress".to_owned(),
+                    },
+                );
+                path
+            };
+            let cef_path = CefString::from(path.to_string_lossy().as_ref());
+            // show_dialog=0: write straight to the product-owned downloads root.
+            callback.cont(Some(&cef_path), 0);
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let Some(item) = download_item else { return };
+            let callback = callback.cloned();
+            let id = item.id().to_string();
+            let received = item.received_bytes().max(0) as u64;
+            let total = item.total_bytes().max(0) as u64;
+            let percent = item.percent_complete();
+            let in_progress = item.is_in_progress() != 0;
+            let complete = item.is_complete() != 0;
+            let canceled = item.is_canceled() != 0;
+            let interrupted = item.is_interrupted() != 0;
+            let full_path = CefString::from(&item.full_path()).to_string();
+            let interrupt_reason = interrupted
+                .then(|| format!("{:?}", item.interrupt_reason()));
+            let mut browser = browser.cloned();
+            let identity = {
+                let state = self.shared.borrow();
+                browser_identity(&state, browser.as_mut())
+            };
+            let cancel = {
+                let mut state = self.shared.borrow_mut();
+                let max = state.max_download_bytes;
+                let Some(position) = state
+                    .downloads
+                    .iter()
+                    .position(|record| record.info.download_id == id)
+                else {
+                    return;
+                };
+                let (cancel, event) = {
+                    let record = &mut state.downloads[position];
+                    record.info.received_bytes = received;
+                    record.info.total_bytes = total;
+                    record.info.percent = percent;
+                    record.info.updated_at_ms = now_ms();
+                    if !full_path.is_empty() {
+                        record.info.path = Some(full_path);
+                    }
+                    let too_large = in_progress && received > max;
+                    if too_large && record.info.interrupt_reason.is_none() {
+                        record.info.interrupt_reason = Some("too_large".to_owned());
+                    }
+                    let next_state = if too_large {
+                        "canceled"
+                    } else if complete {
+                        "completed"
+                    } else if canceled {
+                        "canceled"
+                    } else if interrupted {
+                        "interrupted"
+                    } else {
+                        "in_progress"
+                    };
+                    let cancel = in_progress && (record.cancel_requested || too_large);
+                    let changed = record.info.state != next_state;
+                    record.info.state = next_state.to_owned();
+                    if interrupted && record.info.interrupt_reason.is_none() {
+                        record.info.interrupt_reason = interrupt_reason;
+                    }
+                    let event = changed.then(|| {
+                        (
+                            record.info.download_id.clone(),
+                            record.info.url.clone(),
+                            record.info.path.clone(),
+                            record.info.state.clone(),
+                        )
+                    });
+                    (cancel, event)
+                };
+                if let Some((download_id, url, path, state_text)) = event {
+                    state.emit(
+                        identity,
+                        BrowserEvent::Download {
+                            download_id,
+                            url,
+                            path,
+                            state: state_text,
+                        },
+                    );
+                }
+                cancel
+            };
+            if cancel
+                && let Some(callback) = callback
+            {
+                callback.cancel();
+            }
+        }
+    }
+}
+
+wrap_load_handler! {    struct RuntimeLoadHandler {
         shared: Rc<RefCell<RuntimeState>>,
     }
 
@@ -877,6 +1139,9 @@ impl CefRuntime {
             next_dialog_serial: 0,
             dialogs: HashMap::new(),
             popups: VecDeque::new(),
+            downloads_root: config.data_root.join("browser/cef/artifacts/downloads"),
+            max_download_bytes: config.max_download_bytes.max(1),
+            downloads: VecDeque::new(),
             allow: config
                 .navigation_policy
                 .clone()
@@ -892,6 +1157,8 @@ impl CefRuntime {
         let system_cache = system_root.join("cache");
         std::fs::create_dir_all(&system_cache).map_err(io_error)?;
         std::fs::create_dir_all(profile_root.join("artifacts")).map_err(io_error)?;
+        std::fs::create_dir_all(config.data_root.join("browser/cef/artifacts/downloads"))
+            .map_err(io_error)?;
 
         let mut settings = Settings {
             external_message_pump: 1,
@@ -1059,6 +1326,43 @@ impl CefRuntime {
     /// Blocked popup attempts, oldest first (bounded by [`POPUP_HISTORY`]).
     pub fn popup_records(&self) -> Vec<PopupRecord> {
         self.shared.borrow().popups.iter().cloned().collect()
+    }
+
+    /// Browser downloads, oldest first (bounded by [`DOWNLOAD_HISTORY`]).
+    pub fn downloads(&self) -> Vec<DownloadInfo> {
+        self.shared
+            .borrow()
+            .downloads
+            .iter()
+            .map(|record| record.info.clone())
+            .collect()
+    }
+
+    /// Request cancellation of an in-progress download. CEF can only be
+    /// canceled from `on_download_updated`, so this arms the next update.
+    pub fn cancel_download(&self, download_id: &str) -> Result<(), BrowserError> {
+        let mut state = self.shared.borrow_mut();
+        let Some(record) = state
+            .downloads
+            .iter_mut()
+            .find(|record| record.info.download_id == download_id)
+        else {
+            return Err(BrowserError::new(
+                ErrorClass::InvalidParams,
+                format!("download {download_id} does not exist"),
+            ));
+        };
+        if record.info.state != "in_progress" {
+            return Err(BrowserError::new(
+                ErrorClass::InvalidParams,
+                format!(
+                    "download {download_id} is {}, not in progress",
+                    record.info.state
+                ),
+            ));
+        }
+        record.cancel_requested = true;
+        Ok(())
     }
 
     /// Answer a pending dialog. `accept=false` dismisses/cancels (and keeps the
@@ -1599,5 +1903,36 @@ mod tests {
     fn dialog_timeout_is_bounded() {
         assert!(DIALOG_TIMEOUT >= Duration::from_secs(5));
         assert!(DIALOG_TIMEOUT <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn download_names_cannot_escape_the_downloads_root() {
+        assert_eq!(sanitize_download_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_name(".hidden"), "hidden");
+        assert_eq!(sanitize_download_name("a/b\\c"), "b_c");
+        assert_eq!(sanitize_download_name("   "), "download");
+        assert_eq!(sanitize_download_name("report.pdf"), "report.pdf");
+    }
+
+    #[test]
+    fn download_paths_do_not_collide() {
+        let root = std::env::temp_dir().join(format!(
+            "bytehost-downloads-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let first = unique_download_path(&root, "file.txt");
+        assert_eq!(first.file_name().unwrap(), "file.txt");
+        std::fs::write(&first, b"x").unwrap();
+        let second = unique_download_path(&root, "file.txt");
+        assert_eq!(second.file_name().unwrap(), "file-1.txt");
+        std::fs::write(&second, b"x").unwrap();
+        assert_eq!(
+            unique_download_path(&root, "file.txt").file_name().unwrap(),
+            "file-2.txt"
+        );
+        assert!(unique_download_path(&root, "../../escape").starts_with(&root));
+        std::fs::remove_dir_all(&root).ok();
     }
 }
