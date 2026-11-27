@@ -60,6 +60,8 @@ impl std::fmt::Debug for CefRuntimeConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevToolsResult {
     pub id: i32,
+    /// Flat-session id for OOPIF commands (`None` is the page session).
+    pub session_id: Option<String>,
     pub method: Option<String>,
     /// Raw JSON body (`{"id":..,"result":..}` or `{"id":..,"error":..}`).
     pub body: String,
@@ -71,6 +73,9 @@ pub struct DevToolsEvent {
     /// target in the runtime, so this is what lets a product attribute
     /// console/network events to the right tab.
     pub target: Option<TargetId>,
+    /// Flat-session id when the event came from an attached child target
+    /// (OOPIF); `None` is the page session.
+    pub session_id: Option<String>,
     pub method: String,
     pub params: String,
 }
@@ -1043,6 +1048,11 @@ wrap_dev_tools_message_observer! {
             };
             let mut state = self.shared.borrow_mut();
             let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+            let session_id = parsed
+                .as_ref()
+                .and_then(|v| v.get("sessionId"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
             if let Some(id) = parsed
                 .as_ref()
                 .and_then(|v| v.get("id"))
@@ -1055,6 +1065,7 @@ wrap_dev_tools_message_observer! {
                 }
                 state.devtools_results.push_back(DevToolsResult {
                     id,
+                    session_id,
                     method,
                     body,
                 });
@@ -1076,6 +1087,7 @@ wrap_dev_tools_message_observer! {
                     .map(|identity| identity.target);
                 state.devtools_events.push_back(DevToolsEvent {
                     target,
+                    session_id,
                     method: method.to_owned(),
                     params,
                 });
@@ -1686,6 +1698,27 @@ impl CefRuntime {
         method: &str,
         params_json: Option<&serde_json::Value>,
     ) -> Result<i32, BrowserError> {
+        self.send_devtools_message(target, None, method, params_json)
+    }
+
+    /// Send a DevTools command inside an attached flat session (OOPIF).
+    pub fn send_devtools_in_session(
+        &self,
+        target: &TargetId,
+        session_id: &str,
+        method: &str,
+        params_json: Option<&serde_json::Value>,
+    ) -> Result<i32, BrowserError> {
+        self.send_devtools_message(target, Some(session_id), method, params_json)
+    }
+
+    fn send_devtools_message(
+        &self,
+        target: &TargetId,
+        session_id: Option<&str>,
+        method: &str,
+        params_json: Option<&serde_json::Value>,
+    ) -> Result<i32, BrowserError> {
         let mut state = self.shared.borrow_mut();
         let Some(entry) = state.targets.get(target) else {
             return Err(target_unavailable());
@@ -1697,6 +1730,9 @@ impl CefRuntime {
         let mut message = serde_json::Map::new();
         message.insert("id".into(), serde_json::json!(id));
         message.insert("method".into(), serde_json::json!(method));
+        if let Some(session_id) = session_id {
+            message.insert("sessionId".into(), serde_json::json!(session_id));
+        }
         if let Some(params) = params_json {
             message.insert("params".into(), params.clone());
         }
