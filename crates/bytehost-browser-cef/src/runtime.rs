@@ -64,6 +64,10 @@ pub struct DevToolsResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevToolsEvent {
+    /// Target that produced this event. The event queue is shared by every
+    /// target in the runtime, so this is what lets a product attribute
+    /// console/network events to the right tab.
+    pub target: Option<TargetId>,
     pub method: String,
     pub params: String,
 }
@@ -769,7 +773,7 @@ wrap_dev_tools_message_observer! {
     impl DevToolsMessageObserver {
         fn on_dev_tools_message(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             message: Option<&[u8]>,
         ) -> i32 {
             let Some(body) = message.map(|m| String::from_utf8_lossy(m).into_owned()) else {
@@ -805,7 +809,11 @@ wrap_dev_tools_message_observer! {
                 if state.devtools_events.len() >= 4096 {
                     state.devtools_events.pop_front();
                 }
+                let mut browser = browser.cloned();
+                let target = browser_identity(&state, browser.as_mut())
+                    .map(|identity| identity.target);
                 state.devtools_events.push_back(DevToolsEvent {
+                    target,
                     method: method.to_owned(),
                     params,
                 });
