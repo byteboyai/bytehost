@@ -52,6 +52,12 @@ pub enum BrowserEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opener: Option<TargetId>,
     },
+    /// A page asked to open a new tab/window (`target="_blank"` link or a
+    /// user-gesture `window.open`). The runtime always blocks the native new
+    /// tab/window; the host opens its own browser UI instead.
+    NewTabRequested {
+        url: String,
+    },
     DialogOpened {
         dialog_id: String,
         dialog_kind: String,

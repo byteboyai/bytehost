@@ -357,7 +357,10 @@ wrap_client! {
             Some(RuntimeDisplayHandler::new(self.shared.clone()))
         }
         fn request_handler(&self) -> Option<RequestHandler> {
-            Some(RuntimeRequestHandler::new(self.allow.clone()))
+            Some(RuntimeRequestHandler::new(
+                self.allow.clone(),
+                self.shared.clone(),
+            ))
         }
         fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
             Some(RuntimeJsDialogHandler::new(self.shared.clone()))
@@ -368,10 +371,13 @@ wrap_client! {
     }
 }
 
-// Only the policy is shared here: these handlers do not touch GUI state.
+// The request handler needs the runtime state to report `target="_blank"`
+// links as new-tab requests (the host opens its own tab; the native one is
+// always blocked). It never touches GUI state beyond that.
 wrap_request_handler! {
     struct RuntimeRequestHandler {
         allow: NavigationPolicy,
+        shared: Rc<RefCell<RuntimeState>>,
     }
     impl RequestHandler {
         fn on_before_browse(
@@ -391,23 +397,24 @@ wrap_request_handler! {
 
         fn on_open_urlfrom_tab(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             target_url: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
             _user_gesture: i32,
         ) -> i32 {
-            match target_url {
-                Some(url) => {
-                    let url = url.to_string();
-                    if url.is_empty() {
-                        0
-                    } else {
-                        (!(self.allow)(&url)) as i32
-                    }
-                }
-                None => 0,
+            let url = target_url.map(|url| url.to_string()).unwrap_or_default();
+            if !url.is_empty() && (self.allow)(&url) {
+                let mut browser = browser.cloned();
+                let identity = {
+                    let state = self.shared.borrow();
+                    browser_identity(&state, browser.as_mut())
+                };
+                let mut state = self.shared.borrow_mut();
+                state.emit(identity, BrowserEvent::NewTabRequested { url });
             }
+            // Always block the native new tab/window; the host opens its own.
+            1
         }
     }
 }
@@ -442,7 +449,7 @@ wrap_life_span_handler! {
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
-            _user_gesture: i32,
+            user_gesture: i32,
             _popup_features: Option<&PopupFeatures>,
             _window_info: Option<&mut WindowInfo>,
             _client: Option<&mut Option<Client>>,
@@ -451,7 +458,9 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
             // Never create an untracked popup. Record the attempt (with opener)
-            // so the product can report it, then block it.
+            // so the product can report it, then block it. A user-gesture popup
+            // is additionally reported as a new-tab request so a browsing panel
+            // can open it; silent popups stay blocked.
             let url = target_url.map(|url| url.to_string()).unwrap_or_default();
             if !url.is_empty() {
                 let mut browser = browser.cloned();
@@ -469,7 +478,17 @@ wrap_life_span_handler! {
                         at_ms: now_ms(),
                     },
                 );
-                state.emit(identity, BrowserEvent::Popup { url, opener });
+                let allow_new_tab = user_gesture != 0 && (state.allow)(&url);
+                state.emit(
+                    identity.clone(),
+                    BrowserEvent::Popup {
+                        url: url.clone(),
+                        opener,
+                    },
+                );
+                if allow_new_tab {
+                    state.emit(identity, BrowserEvent::NewTabRequested { url });
+                }
             }
             1
         }
