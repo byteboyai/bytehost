@@ -133,6 +133,8 @@ pub fn install_standard_edit_menu() -> bool {
     let edit = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Edit"));
     for item in standard_edit_menu_items() {
         let action = match item.selector {
+            "undo:" => sel!(undo:),
+            "redo:" => sel!(redo:),
             "cut:" => sel!(cut:),
             "copy:" => sel!(copy:),
             "paste:" => sel!(paste:),
