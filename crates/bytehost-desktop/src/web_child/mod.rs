@@ -10,11 +10,13 @@ mod apple;
 pub mod edit_menu;
 pub mod plan;
 mod pool;
+pub mod zoom_menu;
 
 #[cfg(target_os = "macos")]
-pub use apple::{install_find_shortcut, install_standard_edit_menu};
+pub use apple::{install_find_shortcut, install_standard_edit_menu, install_zoom_shortcuts};
 pub use edit_menu::{EditItem, standard_edit_menu_items};
 pub use plan::{
     ExistingTab, LoadVerdict, NavTracker, PoolAction, WebTabSpec, plan_pool, plan_sync, wry_target,
 };
 pub use pool::{NAV_STALL_TIMEOUT, WebEvent, WebNav, WebPool};
+pub use zoom_menu::{ZoomItem, ZoomShortcut, zoom_menu_items};

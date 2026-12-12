@@ -4,6 +4,7 @@
 //! `digger/docs/superpowers/reviews/2026-10-28-browser-panel-spikes.md`。
 
 use super::edit_menu::standard_edit_menu_items;
+use super::zoom_menu::{ZoomShortcut, zoom_menu_items};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -258,6 +259,102 @@ pub fn install_find_shortcut(on_find: impl Fn() + 'static) -> bool {
     unsafe { item.setTarget(Some(&target)) };
     edit.addItem(&item);
     FIND_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
+    true
+}
+
+struct ZoomIvars {
+    on_zoom: Box<dyn Fn(ZoomShortcut)>,
+}
+
+define_class!(
+    /// 缩放菜单项的目标。同 ⌘F:只在 first responder 是**池里的** webview 时启用,别处的缩放键由各自的视图处理。
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ZoomIvars]
+    struct ZoomTarget;
+
+    unsafe impl NSObjectProtocol for ZoomTarget {}
+
+    impl ZoomTarget {
+        #[unsafe(method(browserZoomIn:))]
+        fn zoom_in(&self, _sender: Option<&AnyObject>) {
+            (self.ivars().on_zoom)(ZoomShortcut::In);
+        }
+
+        #[unsafe(method(browserZoomOut:))]
+        fn zoom_out(&self, _sender: Option<&AnyObject>) {
+            (self.ivars().on_zoom)(ZoomShortcut::Out);
+        }
+
+        #[unsafe(method(browserZoomReset:))]
+        fn zoom_reset(&self, _sender: Option<&AnyObject>) {
+            (self.ivars().on_zoom)(ZoomShortcut::Reset);
+        }
+
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, _item: Option<&AnyObject>) -> Bool {
+            Bool::new(super::pool::first_responder_is_pool_view())
+        }
+    }
+);
+
+thread_local! {
+    // 菜单项对 target 是 weak 引用:target 必须由我们自己活着。`Some` 同时表示"装过了"。
+    static ZOOM_TARGET: RefCell<Option<Retained<ZoomTarget>>> = const { RefCell::new(None) };
+}
+
+/// 在主菜单追加「View」菜单(Zoom In / Zoom Out / Actual Size,Ctrl+加 / 减 / 1),按下时调 `on_zoom`;只在 first
+/// responder 是某个 `WebPool` 里的 webview 时启用。必须在 [`install_standard_edit_menu`] 之后调(要有主菜单);
+/// 主线程、幂等。返回是否这次真的装了。
+pub fn install_zoom_shortcuts(on_zoom: impl Fn(ZoomShortcut) + 'static) -> bool {
+    use objc2::sel;
+    use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    if ZOOM_TARGET.with(|slot| slot.borrow().is_some()) {
+        return false;
+    }
+    let Some(main) = NSApplication::sharedApplication(mtm).mainMenu() else {
+        return false;
+    };
+    let target = mtm.alloc::<ZoomTarget>().set_ivars(ZoomIvars {
+        on_zoom: Box::new(on_zoom),
+    });
+    let target: Retained<ZoomTarget> = unsafe { msg_send![super(target), init] };
+    let holder = NSMenuItem::new(mtm);
+    main.addItem(&holder);
+    let view = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("View"));
+    for item in zoom_menu_items() {
+        let action = match item.action {
+            ZoomShortcut::In => sel!(browserZoomIn:),
+            ZoomShortcut::Out => sel!(browserZoomOut:),
+            ZoomShortcut::Reset => sel!(browserZoomReset:),
+        };
+        let menu_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str(item.title),
+                Some(action),
+                &NSString::from_str(item.key),
+            )
+        };
+        let mut modifiers = NSEventModifierFlags::Control;
+        if item.shift {
+            modifiers |= NSEventModifierFlags::Shift;
+        }
+        menu_item.setKeyEquivalentModifierMask(modifiers);
+        if item.hidden {
+            menu_item.setHidden(true);
+            menu_item.setAllowsKeyEquivalentWhenHidden(true);
+        }
+        unsafe { menu_item.setTarget(Some(&target)) };
+        view.addItem(&menu_item);
+    }
+    holder.setSubmenu(Some(&view));
+    ZOOM_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
     true
 }
 
