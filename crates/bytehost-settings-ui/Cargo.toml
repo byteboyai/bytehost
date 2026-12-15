@@ -11,7 +11,7 @@ bytehost-settings = { path = "../bytehost-settings" }
 bytehost-git-accounts = { path = "../bytehost-git-accounts" }
 bytehost-apps = { path = "../bytehost-apps" }
 bytehost-panel = { path = "../bytehost-panel" }
-byteui = { git = "https://github.com/byteboyai/byteui", tag = "v0.5.3" }
+byteui = { git = "https://github.com/byteboyai/byteui", tag = "v0.5.4" }
 # 只消费 iced 的核心契约;不打开任何渲染器后端——消费方(dozer / digger)决定后端,
 # feature 合并后 `iced_renderer::Renderer` 是同一个类型。
 iced = { version = "0.14", default-features = false, features = ["tokio"] }
